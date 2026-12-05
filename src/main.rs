@@ -223,29 +223,34 @@ fn flag(j: &Json, k: &str) -> bool {
 }
 
 const DEFAULTS: &[(&str, f64)] = &[
-    // En iyi sürüş parametreleri koda gömüldü (3-tur eğitimi ile ayarlanmış değerler).
-    ("mu", 0.9900437392883955),
-    ("mu_gravel", 0.5650400590846252),
-    ("safety", 0.9973672918362076),
-    ("brake", 8.603405268096207),
-    ("brake_gravel", 6.227606827749936),
-    ("vmax", 67.74283196739664),
+    // Driving parameters, baked in. Tuned over 3-lap races, then fine-tuned with mixed
+    // dry+rain, 2+3 lap races (parameter search is now saturated, ~0.1% changes).
+    ("mu", 0.9910199816058202),
+    ("mu_gravel", 0.5650757340907671),
+    ("safety", 0.9984968265340719),
+    ("brake", 8.613422603108795),
+    ("brake_gravel", 6.161499486717778),
+    // Rain grip loss per surface at full rain (hidden in [0.25,0.40] / [0.10,0.20] / [0.20,0.30]).
+    ("wet_loss_asphalt", 0.3395059449161468),
+    ("wet_loss_gravel", 0.14065248754798262),
+    ("wet_loss_grass", 0.2394915363007745),
+    ("vmax", 67.91058507470717),
     ("line_iters", 110.61565602366335),
-    ("line_margin", 0.23809080149710546),
-    ("ld_base", 10.174993926772256),
-    ("ld_gain", 0.7513576456417297),
+    ("line_margin", 0.23894221672230387),
+    ("ld_base", 10.362125597827381),
+    ("ld_gain", 0.765397040620145),
     ("ld_min", 10.0),
     ("ld_max", 35.247409185108594),
-    ("steer_gain", 1.0723113767266672),
+    ("steer_gain", 1.0760589898712898),
     ("thr_a", 0.8),
     ("thr_b", 0.1),
     ("thr_c", 0.35),
     ("thr_d", 0.7),
     ("thr_coast", 0.6),
     ("brake_gain", 0.6),
-    ("brake_max", 0.9669400215271736),
-    ("boost_k", 0.0031073156539718956),
-    ("boost_v", 19.559363899897367),
+    ("brake_max", 0.9682255670363518),
+    ("boost_k", 0.003135563390040835),
+    ("boost_v", 19.683319432931132),
     ("boost_energy", 0.02),
     ("boost_ahead_base", 40.0),
     ("boost_ahead_gain", 1.6),
@@ -442,6 +447,20 @@ fn main() {
     let laps = init.get("laps").map(|v| v.as_f64()).unwrap_or(2.0) as i64;
     let use_tyre_wear = laps >= 3;
 
+    // Wet tyres keep 70% of the grip when it rains (rain's grip loss is scaled by WET_TYRE_LOSS).
+    let tyres_name = init
+        .get("setup")
+        .and_then(|s| s.get("tyres"))
+        .map(|v| v.as_str())
+        .unwrap_or("");
+    let is_wet_tyre = tyres_name == "wet";
+    let wet_share = if is_wet_tyre { 0.30 } else { 1.0 };
+
+    // Estimates of the hidden per-race rain grip loss, per surface (asphalt, gravel, grass).
+    let wet_loss_asphalt = p["wet_loss_asphalt"];
+    let wet_loss_gravel = p["wet_loss_gravel"];
+    let wet_loss_grass = p["wet_loss_grass"];
+
     let mu_asphalt = p["mu"];
     let mu_gravel = p["mu_gravel"];
 
@@ -531,11 +550,20 @@ fn main() {
     let safety = p["safety"];
     let brake = p["brake"];
     let brake_gravel = p["brake_gravel"];
-    let build_speed = |grip_scale: f64| -> Vec<f64> {
+    // Rain scales both cornering grip and braking (the engine's friction circle limits both).
+    let build_speed = |grip_scale: f64, rain: f64| -> Vec<f64> {
         let vmax_eff = vmax;
         let mut vv = vec![0.0; n];
         for i in 0..n {
-            let mu = if surf[i] == 1 { mu_gravel } else { mu_asphalt } * tyre_grip * grip_scale;
+            let (base_mu, wet_loss) = if surf[i] == 1 {
+                (mu_gravel, wet_loss_gravel)
+            } else if surf[i] == 2 {
+                (mu_asphalt, wet_loss_grass)
+            } else {
+                (mu_asphalt, wet_loss_asphalt)
+            };
+            let rain_scale = 1.0 - rain * wet_loss * wet_share;
+            let mu = base_mu * tyre_grip * grip_scale * rain_scale;
             let k = curv[i].abs();
             let sp = if k < 1e-4 {
                 vmax_eff
@@ -552,7 +580,14 @@ fn main() {
         for _ in 0..2 {
             for i in (0..n).rev() {
                 let j = (i + 1) % n;
-                let b = if surf[i] == 1 { brake_gravel } else { brake };
+                let (base_b, wet_loss) = if surf[i] == 1 {
+                    (brake_gravel, wet_loss_gravel)
+                } else if surf[i] == 2 {
+                    (brake, wet_loss_grass)
+                } else {
+                    (brake, wet_loss_asphalt)
+                };
+                let b = base_b * (1.0 - rain * wet_loss * wet_share);
                 let cap = (vv[j] * vv[j] + 2.0 * b * l[i]).sqrt();
                 if cap < vv[i] {
                     vv[i] = cap;
@@ -561,7 +596,8 @@ fn main() {
         }
         vv
     };
-    let mut v = build_speed(1.0);
+    let mut v = build_speed(1.0, 0.0);
+    let mut last_rain = 0.0_f64;
 
     let mut hint = 0usize;
     let mut stuck_ticks = 0i32;
@@ -600,10 +636,17 @@ fn main() {
         let speed = (vx * vx + vy * vy).sqrt();
         let vlong = vx * heading.cos() + vy * heading.sin();
 
-        // Rebuild the speed profile every tick to track tyre wear (3+ lap races only).
-        if use_tyre_wear {
-            let gf = tyre_grip_factor(field(car, "distance"), tyre_life, tyre_wear, tyre_cliff, tyre_cliff_len);
-            v = build_speed(gf);
+        // Rain is sent every tick; rebuild the speed profile when it changes (and every tick on
+        // 3+ lap races, to track tyre wear).
+        let rain = clamp(field(&msg, "rain"), 0.0, 1.0);
+        let gf = if use_tyre_wear {
+            tyre_grip_factor(field(car, "distance"), tyre_life, tyre_wear, tyre_cliff, tyre_cliff_len)
+        } else {
+            1.0
+        };
+        if use_tyre_wear || (rain - last_rain).abs() > 1e-6 {
+            v = build_speed(gf, rain);
+            last_rain = rain;
         }
 
         let (s, idx, _dist) = locate(&x, &y, &sline, &l, cx, cy, hint);
