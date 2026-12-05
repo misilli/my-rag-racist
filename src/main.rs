@@ -234,6 +234,18 @@ const DEFAULTS: &[(&str, f64)] = &[
     ("wet_loss_asphalt", 0.3395059449161468),
     ("wet_loss_gravel", 0.14065248754798262),
     ("wet_loss_grass", 0.2394915363007745),
+    // Online grip adaptation: learn the hidden per-race grip (mu and wetLoss) from the car's
+    // sideways slip. The engine cancels all sideways velocity unless the tyres are at the limit,
+    // so |vSide| ~ 0 means we still have margin, and |vSide| large means we are sliding.
+    ("grip_enable", 1.0),
+    ("grip_up", 0.001553226362491922),
+    ("grip_down", 0.003980840144685958),
+    ("grip_vgrip", 0.16422073776098906),
+    ("grip_vslide", 1.1499754401227957),
+    // Hidden mu is 0.95..1.15 and our base mu is ~0.99, so the useful scale is ~0.95..1.17.
+    ("grip_min", 0.9539412291451526),
+    ("grip_max", 1.1682774618496137),
+    ("grip_curv", 0.0030828488454659737),
     ("vmax", 67.91058507470717),
     ("line_iters", 110.61565602366335),
     ("line_margin", 0.23894221672230387),
@@ -397,6 +409,7 @@ fn tyre_grip_factor(distance: f64, tyre_life: f64, tyre_wear: f64, tyre_cliff: f
 
 fn main() {
     let (p, style) = load_params();
+    let grip_debug = std::env::var("RAM_GRIP_DEBUG").is_ok();
 
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -460,6 +473,17 @@ fn main() {
     let wet_loss_asphalt = p["wet_loss_asphalt"];
     let wet_loss_gravel = p["wet_loss_gravel"];
     let wet_loss_grass = p["wet_loss_grass"];
+
+    // Online grip adaptation settings (see DEFAULTS). Only used over 3+ laps: qualifying is
+    // 2 laps and is already well tuned, while the 3-lap final is where adaptation pays off.
+    let grip_enable = p["grip_enable"] > 0.5 && laps >= 3;
+    let grip_up = p["grip_up"];
+    let grip_down = p["grip_down"];
+    let grip_vgrip = p["grip_vgrip"];
+    let grip_vslide = p["grip_vslide"];
+    let grip_min = p["grip_min"];
+    let grip_max = p["grip_max"];
+    let grip_curv = p["grip_curv"];
 
     let mu_asphalt = p["mu"];
     let mu_gravel = p["mu_gravel"];
@@ -551,19 +575,20 @@ fn main() {
     let brake = p["brake"];
     let brake_gravel = p["brake_gravel"];
     // Rain scales both cornering grip and braking (the engine's friction circle limits both).
-    let build_speed = |grip_scale: f64, rain: f64| -> Vec<f64> {
+    // The per-surface online grip scale (learned from slip) multiplies both as well.
+    let build_speed = |grip_scale: f64, rain: f64, scale_a: f64, scale_g: f64| -> Vec<f64> {
         let vmax_eff = vmax;
         let mut vv = vec![0.0; n];
         for i in 0..n {
-            let (base_mu, wet_loss) = if surf[i] == 1 {
-                (mu_gravel, wet_loss_gravel)
+            let (base_mu, wet_loss, surf_scale) = if surf[i] == 1 {
+                (mu_gravel, wet_loss_gravel, scale_g)
             } else if surf[i] == 2 {
-                (mu_asphalt, wet_loss_grass)
+                (mu_asphalt, wet_loss_grass, scale_a)
             } else {
-                (mu_asphalt, wet_loss_asphalt)
+                (mu_asphalt, wet_loss_asphalt, scale_a)
             };
             let rain_scale = 1.0 - rain * wet_loss * wet_share;
-            let mu = base_mu * tyre_grip * grip_scale * rain_scale;
+            let mu = base_mu * tyre_grip * grip_scale * rain_scale * surf_scale;
             let k = curv[i].abs();
             let sp = if k < 1e-4 {
                 vmax_eff
@@ -580,14 +605,14 @@ fn main() {
         for _ in 0..2 {
             for i in (0..n).rev() {
                 let j = (i + 1) % n;
-                let (base_b, wet_loss) = if surf[i] == 1 {
-                    (brake_gravel, wet_loss_gravel)
+                let (base_b, wet_loss, surf_scale) = if surf[i] == 1 {
+                    (brake_gravel, wet_loss_gravel, scale_g)
                 } else if surf[i] == 2 {
-                    (brake, wet_loss_grass)
+                    (brake, wet_loss_grass, scale_a)
                 } else {
-                    (brake, wet_loss_asphalt)
+                    (brake, wet_loss_asphalt, scale_a)
                 };
-                let b = base_b * (1.0 - rain * wet_loss * wet_share);
+                let b = base_b * (1.0 - rain * wet_loss * wet_share) * surf_scale;
                 let cap = (vv[j] * vv[j] + 2.0 * b * l[i]).sqrt();
                 if cap < vv[i] {
                     vv[i] = cap;
@@ -596,8 +621,12 @@ fn main() {
         }
         vv
     };
-    let mut v = build_speed(1.0, 0.0);
+    let mut v = build_speed(1.0, 0.0, 1.0, 1.0);
     let mut last_rain = 0.0_f64;
+    let mut grip_a = 1.0_f64;
+    let mut grip_g = 1.0_f64;
+    let mut last_thr = 0.0_f64;
+    let mut tick_no = 0i64;
 
     let mut hint = 0usize;
     let mut stuck_ticks = 0i32;
@@ -635,24 +664,65 @@ fn main() {
         let vy = field(car, "vy");
         let speed = (vx * vx + vy * vy).sqrt();
         let vlong = vx * heading.cos() + vy * heading.sin();
+        // Sideways velocity: the engine cancels it completely unless the tyres are at the limit.
+        let vside = vx * (-heading.sin()) + vy * heading.cos();
 
         // Rain is sent every tick; rebuild the speed profile when it changes (and every tick on
-        // 3+ lap races, to track tyre wear).
+        // 3+ lap races, to track tyre wear, or when online grip adaptation is on).
         let rain = clamp(field(&msg, "rain"), 0.0, 1.0);
         let gf = if use_tyre_wear {
             tyre_grip_factor(field(car, "distance"), tyre_life, tyre_wear, tyre_cliff, tyre_cliff_len)
         } else {
             1.0
         };
-        if use_tyre_wear || (rain - last_rain).abs() > 1e-6 {
-            v = build_speed(gf, rain);
-            last_rain = rain;
-        }
 
         let (s, idx, _dist) = locate(&x, &y, &sline, &l, cx, cy, hint);
         hint = idx;
 
         let surface = field(car, "surface") as i64;
+
+        // Online grip adaptation. Small |vSide| while cornering near the limit means the tyres
+        // still have margin (hidden grip is higher than assumed); a large |vSide| means sliding
+        // (hidden grip is lower). Adapt per surface (asphalt/kerb vs gravel).
+        // Only learn from steady cornering: hard braking/acceleration also use grip (friction
+        // circle) and create slip that says nothing about the lateral grip limit.
+        if grip_enable && speed > 8.0 && last_thr.abs() < 0.35 {
+            let vs = vside.abs();
+            let khere = curv[idx].abs();
+            let mu_est = if surface == 1 { mu_gravel * grip_g } else { mu_asphalt * grip_a };
+            let near_limit = khere > grip_curv && speed * speed * khere > 0.5 * mu_est * g;
+            if surface == 1 {
+                if vs > grip_vslide {
+                    grip_g = (grip_g - grip_down * (vs - grip_vslide).min(2.0)).max(grip_min);
+                } else if vs < grip_vgrip && near_limit {
+                    grip_g = (grip_g + grip_up).min(grip_max);
+                }
+            } else if surface == 0 || surface == 3 {
+                if vs > grip_vslide {
+                    grip_a = (grip_a - grip_down * (vs - grip_vslide).min(2.0)).max(grip_min);
+                } else if vs < grip_vgrip && near_limit {
+                    grip_a = (grip_a + grip_up).min(grip_max);
+                }
+            }
+        }
+
+        if use_tyre_wear || grip_enable || (rain - last_rain).abs() > 1e-6 {
+            v = build_speed(gf, rain, grip_a, grip_g);
+            last_rain = rain;
+        }
+
+        tick_no += 1;
+        if grip_debug && tick_no % 200 == 0 {
+            eprintln!(
+                "GRIP t={} a={:.3} g={:.3} vs={:.2} rain={:.2}",
+                tick_no,
+                grip_a,
+                grip_g,
+                vside.abs(),
+                rain
+            );
+        }
+
         let target = if surface == 2 {
             8.0
         } else {
@@ -871,6 +941,7 @@ fn main() {
             }
         }
 
+        last_thr = thr;
         writeln!(out, "{:.3} {:.4} {}", thr, steer, boost).ok();
         out.flush().ok();
     }
