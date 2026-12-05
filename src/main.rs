@@ -246,6 +246,9 @@ const DEFAULTS: &[(&str, f64)] = &[
     ("grip_min", 0.9539412291451526),
     ("grip_max", 1.1682774618496137),
     ("grip_curv", 0.0030828488454659737),
+    // Kerb cutting: how far past the track edge the line may reach on a kerbed side.
+    // 0 = never use kerbs (safe baseline); tuned by the grip-params trainer.
+    ("kerb_extra", 0.0),
     ("vmax", 67.91058507470717),
     ("line_iters", 110.61565602366335),
     ("line_margin", 0.23894221672230387),
@@ -427,12 +430,15 @@ fn main() {
     let mut ys = vec![0.0; n];
     let mut ws = vec![0.0; n];
     let mut surf = vec![0i64; n];
+    let mut kerb = vec![0i64; n];
     for (i, pt) in pts.iter().enumerate() {
         let a = pt.as_arr();
         xs[i] = a.get(0).map(|v| v.as_f64()).unwrap_or(0.0);
         ys[i] = a.get(1).map(|v| v.as_f64()).unwrap_or(0.0);
         ws[i] = a.get(2).map(|v| v.as_f64()).unwrap_or(0.0);
         surf[i] = a.get(3).map(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        // 0 none, 1 kerb on the left, 2 kerb on the right (as seen driving forward).
+        kerb[i] = a.get(4).map(|v| v.as_f64()).unwrap_or(0.0) as i64;
     }
 
     let c = init.get("constants").unwrap_or(&Json::Null);
@@ -444,6 +450,11 @@ fn main() {
     let yaw_max = if yaw_max == 0.0 { 2.0 } else { yaw_max };
     let yaw_full_speed = field(c, "YAW_FULL_SPEED");
     let yaw_full_speed = if yaw_full_speed == 0.0 { 8.0 } else { yaw_full_speed };
+    // Kerbs: a 2 m strip just outside the track edge, with a bit less grip than asphalt.
+    let kerb_grip = field(c, "KERB_GRIP");
+    let kerb_grip = if kerb_grip == 0.0 { 0.85 } else { kerb_grip };
+    let kerb_width = field(c, "KERB_WIDTH");
+    let kerb_width = if kerb_width == 0.0 { 2.0 } else { kerb_width };
 
     // Tyre wear + engine constants (all sent in init.constants).
     let tyre_grip = field(c, "TYRE_GRIP");
@@ -485,6 +496,11 @@ fn main() {
     let grip_max = p["grip_max"];
     let grip_curv = p["grip_curv"];
 
+    // Kerb cutting: how far past the track edge the racing line may reach on a kerbed side.
+    // 0 = never use kerbs (baseline). A small value uses them gently, without kinks.
+    let kerb_extra = p["kerb_extra"];
+    let kerb_on = kerb_extra > 0.05;
+
     let mu_asphalt = p["mu"];
     let mu_gravel = p["mu_gravel"];
 
@@ -509,9 +525,16 @@ fn main() {
         nx[i] = -ty[i];
         ny[i] = tx[i];
     }
-    let lim: Vec<f64> = (0..n)
-        .map(|i| (ws[i] * 0.5 - car_radius - p["line_margin"]).max(0.0))
-        .collect();
+    // Asymmetric line limits: the side that has a kerb may reach onto it (a shorter path,
+    // at the cost of KERB_GRIP less grip there).
+    let mut lim_left = vec![0.0; n];
+    let mut lim_right = vec![0.0; n];
+    for i in 0..n {
+        let base = (ws[i] * 0.5 - car_radius - p["line_margin"]).max(0.0);
+        let kerb_lim = (ws[i] * 0.5 + kerb_extra).min(ws[i] * 0.5 + kerb_width);
+        lim_left[i] = if kerb_on && kerb[i] == 1 { kerb_lim } else { base };
+        lim_right[i] = if kerb_on && kerb[i] == 2 { kerb_lim } else { base };
+    }
 
     // racing line: elastic band
     let mut bigx = xs.clone();
@@ -525,7 +548,7 @@ fn main() {
             let mx = 0.5 * (bigx[a] + bigx[b]);
             let my = 0.5 * (bigy[a] + bigy[b]);
             let mut d = (mx - xs[i]) * nx[i] + (my - ys[i]) * ny[i];
-            d = clamp(d, -lim[i], lim[i]);
+            d = clamp(d, -lim_right[i], lim_left[i]);
             nxx[i] = xs[i] + nx[i] * d;
             nyy[i] = ys[i] + ny[i] * d;
         }
@@ -534,6 +557,17 @@ fn main() {
     }
     let x = bigx;
     let y = bigy;
+
+    // Which racing-line points actually ride on a kerb (car centre beyond the track edge).
+    let mut on_kerb_pt = vec![false; n];
+    if kerb_on {
+        for i in 0..n {
+            let loff = (x[i] - xs[i]) * nx[i] + (y[i] - ys[i]) * ny[i];
+            if (kerb[i] == 1 && loff > ws[i] * 0.5) || (kerb[i] == 2 && -loff > ws[i] * 0.5) {
+                on_kerb_pt[i] = true;
+            }
+        }
+    }
 
     // racing line geometry
     let mut l = vec![0.0; n];
@@ -580,7 +614,9 @@ fn main() {
         let vmax_eff = vmax;
         let mut vv = vec![0.0; n];
         for i in 0..n {
-            let (base_mu, wet_loss, surf_scale) = if surf[i] == 1 {
+            let (base_mu, wet_loss, surf_scale) = if on_kerb_pt[i] {
+                (mu_asphalt * kerb_grip, wet_loss_asphalt, scale_a)
+            } else if surf[i] == 1 {
                 (mu_gravel, wet_loss_gravel, scale_g)
             } else if surf[i] == 2 {
                 (mu_asphalt, wet_loss_grass, scale_a)
@@ -605,7 +641,9 @@ fn main() {
         for _ in 0..2 {
             for i in (0..n).rev() {
                 let j = (i + 1) % n;
-                let (base_b, wet_loss, surf_scale) = if surf[i] == 1 {
+                let (base_b, wet_loss, surf_scale) = if on_kerb_pt[i] {
+                    (brake * kerb_grip, wet_loss_asphalt, scale_a)
+                } else if surf[i] == 1 {
                     (brake_gravel, wet_loss_gravel, scale_g)
                 } else if surf[i] == 2 {
                     (brake, wet_loss_grass, scale_a)
