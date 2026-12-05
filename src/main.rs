@@ -269,6 +269,11 @@ const DEFAULTS: &[(&str, f64)] = &[
     ("boost_energy", 0.028733214778771533),
     ("boost_ahead_base", 40.19227370479357),
     ("boost_ahead_gain", 1.6120943017447429),
+    // Physics gate for overboost: only push when the extra power still fits inside the
+    // friction circle. boost_phys 0 = old behaviour, 1 = gate on.
+    // boost_mu_scale > 1 = optimistic about the hidden grip (lets more pushes through).
+    ("boost_phys", 1.0),
+    ("boost_mu_scale", 1.15),
     ("atk_gap", 26.00052465981241),
     ("atk_off", 0.8675203854718437),
     ("atk_boost", 0.7901211649589576),
@@ -467,6 +472,15 @@ fn main() {
     let tyre_cliff = if tyre_cliff == 0.0 { 0.2 } else { tyre_cliff };
     let tyre_cliff_len = field(c, "TYRE_CLIFF_LENGTH");
     let tyre_cliff_len = if tyre_cliff_len == 0.0 { 800.0 } else { tyre_cliff_len };
+    // Engine constants, used by the boost physics gate.
+    let engine_accel = field(c, "ENGINE_ACCEL");
+    let engine_accel = if engine_accel == 0.0 { 9.0 } else { engine_accel };
+    let engine_power = field(c, "ENGINE_POWER");
+    let engine_power = if engine_power == 0.0 { 225.0 } else { engine_power };
+    let damage_power_loss = field(c, "DAMAGE_POWER_LOSS");
+    let damage_power_loss = if damage_power_loss == 0.0 { 0.5 } else { damage_power_loss };
+    let overboost_share = field(c, "OVERBOOST_SHARE");
+    let downforce = field(c, "DOWNFORCE");
     // Tyre wear only matters over 3+ laps (qualifying is 2 laps, negligible wear).
     let laps = init.get("laps").map(|v| v.as_f64()).unwrap_or(2.0) as i64;
     let use_tyre_wear = laps >= 3;
@@ -940,9 +954,30 @@ fn main() {
         } else if (style == "defansif" || style == "adaptif") && car_behind.is_some() && car_ahead.is_none() {
             boost_k *= 0.80;
         }
+        // Physics gate for overboost: the engine's acceleration and the tyres share one
+        // friction circle.  Overboost asks for 1.35x the engine, so if that request is above
+        // mu*g the engine scales the whole thing by 0.8 and the car accelerates LESS than
+        // without boost.  Only start a push when the request fits inside the grip budget.
+        let mut phys_ok = true;
+        if p["boost_phys"] > 0.5 {
+            let wet_loss_here = if surface == 1 { wet_loss_gravel } else { wet_loss_asphalt };
+            let rain_scale = 1.0 - rain * wet_loss_here * wet_share;
+            let mu_here = if surface == 1 {
+                mu_gravel * grip_g
+            } else if surface == 3 {
+                mu_asphalt * grip_a * kerb_grip
+            } else {
+                mu_asphalt * grip_a
+            };
+            let mu_here = mu_here * gf * rain_scale * (1.0 + downforce * speed * speed).max(0.5);
+            let power = 1.0 - damage_power_loss * field(car, "damage");
+            let base = engine_accel.min(engine_power / speed.max(1.0)) * power;
+            phys_ok = base * (1.0 + overboost_share) <= mu_here * g * p["boost_mu_scale"];
+        }
         if (surface == 0 || surface == 1 || surface == 3)
             && energy > p["boost_energy"]
             && speed > boost_v
+            && phys_ok
         {
             let ahead = p["boost_ahead_base"] + speed * p["boost_ahead_gain"];
             let mut k_ahead = 0.0;
