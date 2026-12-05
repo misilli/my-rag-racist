@@ -1,0 +1,834 @@
+// Race Against Machine bot — faithful Rust port of mybot/bot.py.
+// Zero external dependencies (std only), so it builds offline with plain cargo.
+//
+// Protocol: read JSON messages (one per line) on stdin; write
+// "throttle steer boost" (space separated) per tick on stdout.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::io::{self, BufRead, Write};
+
+// ---------------- minimal JSON (enough for init/tick messages) --------------
+
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(kv) => kv.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_f64(&self) -> f64 {
+        match self {
+            Json::Num(n) => *n,
+            _ => 0.0,
+        }
+    }
+    fn as_bool(&self) -> bool {
+        match self {
+            Json::Bool(b) => *b,
+            _ => false,
+        }
+    }
+    fn as_str(&self) -> &str {
+        match self {
+            Json::Str(s) => s,
+            _ => "",
+        }
+    }
+    fn as_arr(&self) -> &[Json] {
+        match self {
+            Json::Arr(a) => a,
+            _ => &[],
+        }
+    }
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+    fn value(&mut self) -> Json {
+        self.skip_ws();
+        match self.b[self.i] {
+            b'{' => self.obj(),
+            b'[' => self.arr(),
+            b'"' => Json::Str(self.string()),
+            b't' => {
+                self.i += 4;
+                Json::Bool(true)
+            }
+            b'f' => {
+                self.i += 5;
+                Json::Bool(false)
+            }
+            b'n' => {
+                self.i += 4;
+                Json::Null
+            }
+            _ => Json::Num(self.number()),
+        }
+    }
+    fn obj(&mut self) -> Json {
+        self.i += 1;
+        let mut kv = Vec::new();
+        self.skip_ws();
+        if self.b[self.i] == b'}' {
+            self.i += 1;
+            return Json::Obj(kv);
+        }
+        loop {
+            self.skip_ws();
+            let k = self.string();
+            self.skip_ws();
+            self.i += 1; // ':'
+            let v = self.value();
+            kv.push((k, v));
+            self.skip_ws();
+            match self.b[self.i] {
+                b',' => self.i += 1,
+                b'}' => {
+                    self.i += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Json::Obj(kv)
+    }
+    fn arr(&mut self) -> Json {
+        self.i += 1;
+        let mut a = Vec::new();
+        self.skip_ws();
+        if self.b[self.i] == b']' {
+            self.i += 1;
+            return Json::Arr(a);
+        }
+        loop {
+            a.push(self.value());
+            self.skip_ws();
+            match self.b[self.i] {
+                b',' => self.i += 1,
+                b']' => {
+                    self.i += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Json::Arr(a)
+    }
+    fn string(&mut self) -> String {
+        self.i += 1; // '"'
+        let mut out = Vec::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'"' {
+                self.i += 1;
+                break;
+            }
+            if c == b'\\' {
+                self.i += 1;
+                let e = self.b[self.i];
+                match e {
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let h = std::str::from_utf8(&self.b[self.i + 1..self.i + 5])
+                            .ok()
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .unwrap_or(0);
+                        if let Some(ch) = char::from_u32(h) {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        self.i += 4;
+                    }
+                    _ => out.push(e),
+                }
+                self.i += 1;
+            } else {
+                out.push(c);
+                self.i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    fn number(&mut self) -> f64 {
+        let start = self.i;
+        while self.i < self.b.len()
+            && (self.b[self.i].is_ascii_digit()
+                || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
+        {
+            self.i += 1;
+        }
+        std::str::from_utf8(&self.b[start..self.i])
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    }
+}
+
+fn parse(s: &str) -> Json {
+    let mut p = Parser {
+        b: s.as_bytes(),
+        i: 0,
+    };
+    p.value()
+}
+
+// ---------------- helpers ----------------
+
+fn wrap(a: f64) -> f64 {
+    (a + PI).rem_euclid(2.0 * PI) - PI
+}
+
+fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn field(j: &Json, k: &str) -> f64 {
+    j.get(k).map(|v| v.as_f64()).unwrap_or(0.0)
+}
+fn flag(j: &Json, k: &str) -> bool {
+    j.get(k).map(|v| v.as_bool()).unwrap_or(false)
+}
+
+const DEFAULTS: &[(&str, f64)] = &[
+    // En iyi sürüş parametreleri koda gömüldü (3-tur eğitimi ile ayarlanmış değerler).
+    ("mu", 0.9900437392883955),
+    ("mu_gravel", 0.5650400590846252),
+    ("safety", 0.9973672918362076),
+    ("brake", 8.603405268096207),
+    ("brake_gravel", 6.227606827749936),
+    ("vmax", 67.74283196739664),
+    ("line_iters", 110.61565602366335),
+    ("line_margin", 0.23809080149710546),
+    ("ld_base", 10.174993926772256),
+    ("ld_gain", 0.7513576456417297),
+    ("ld_min", 10.0),
+    ("ld_max", 35.247409185108594),
+    ("steer_gain", 1.0723113767266672),
+    ("thr_a", 0.8),
+    ("thr_b", 0.1),
+    ("thr_c", 0.35),
+    ("thr_d", 0.7),
+    ("thr_coast", 0.6),
+    ("brake_gain", 0.6),
+    ("brake_max", 0.9669400215271736),
+    ("boost_k", 0.0031073156539718956),
+    ("boost_v", 19.559363899897367),
+    ("boost_energy", 0.02),
+    ("boost_ahead_base", 40.0),
+    ("boost_ahead_gain", 1.6),
+    ("atk_gap", 26.0),
+    ("atk_off", 0.85),
+    ("atk_boost", 0.80),
+    ("side_clear", 2.0),
+    ("taciz_gap", 30.0),
+    ("ram_off", 1.1),
+];
+
+fn load_params() -> (HashMap<String, f64>, String) {
+    let mut p: HashMap<String, f64> = DEFAULTS
+        .iter()
+        .map(|(k, v)| (k.to_string(), *v))
+        .collect();
+    let mut style = "dengeli".to_string();
+    if let Ok(s) = std::fs::read_to_string("params.json") {
+        if let Json::Obj(kv) = parse(&s) {
+            for (k, v) in kv {
+                if k == "style" {
+                    style = v.as_str().to_string();
+                } else if let Json::Num(n) = v {
+                    p.insert(k, n);
+                }
+            }
+        }
+    }
+    (p, style)
+}
+
+fn index_at(sline: &[f64], l: &[f64], total: f64, s0: f64) -> (usize, f64) {
+    let n = sline.len();
+    let s = s0.rem_euclid(total);
+    let (mut lo, mut hi) = (0usize, n - 1);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if sline[mid] <= s {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let i = lo;
+    let frac = if l[i] > 1e-9 { (s - sline[i]) / l[i] } else { 0.0 };
+    (i, frac)
+}
+
+fn point_at(
+    x: &[f64],
+    y: &[f64],
+    sline: &[f64],
+    l: &[f64],
+    total: f64,
+    s: f64,
+) -> (f64, f64, usize) {
+    let (i, f) = index_at(sline, l, total, s);
+    let j = (i + 1) % x.len();
+    (
+        x[i] + f * (x[j] - x[i]),
+        y[i] + f * (y[j] - y[i]),
+        i,
+    )
+}
+
+fn speed_at(v: &[f64], sline: &[f64], l: &[f64], total: f64, s: f64) -> f64 {
+    let (i, _) = index_at(sline, l, total, s);
+    let j = (i + 1) % v.len();
+    v[i].min(v[j])
+}
+
+fn locate(
+    x: &[f64],
+    y: &[f64],
+    sline: &[f64],
+    l: &[f64],
+    px: f64,
+    py: f64,
+    hint: usize,
+) -> (f64, usize, f64) {
+    let n = x.len();
+    let mut best = f64::INFINITY;
+    let mut bi = hint;
+    let mut bt = 0.0;
+    let lo: i64 = if n > 91 { -45 } else { -(n as i64) };
+    let hi: i64 = if n > 91 { 45 } else { n as i64 };
+    let mut off = lo;
+    while off <= hi {
+        let i = ((hint as i64 + off).rem_euclid(n as i64)) as usize;
+        let j = (i + 1) % n;
+        let dx = x[j] - x[i];
+        let dy = y[j] - y[i];
+        let l2 = dx * dx + dy * dy;
+        let t = if l2 > 1e-12 {
+            ((px - x[i]) * dx + (py - y[i]) * dy) / l2
+        } else {
+            0.0
+        };
+        let t = clamp(t, 0.0, 1.0);
+        let cx = x[i] + t * dx;
+        let cy = y[i] + t * dy;
+        let d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+        if d2 < best {
+            best = d2;
+            bi = i;
+            bt = t;
+        }
+        off += 1;
+    }
+    if best > 400.0 {
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let dx = x[j] - x[i];
+            let dy = y[j] - y[i];
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 > 1e-12 {
+                ((px - x[i]) * dx + (py - y[i]) * dy) / l2
+            } else {
+                0.0
+            };
+            let t = clamp(t, 0.0, 1.0);
+            let cx = x[i] + t * dx;
+            let cy = y[i] + t * dy;
+            let d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+            if d2 < best {
+                best = d2;
+                bi = i;
+                bt = t;
+            }
+        }
+    }
+    (sline[bi] + bt * l[bi], bi, best.sqrt())
+}
+
+/// Tyre grip wear factor at a given total distance (1.0 = fresh tyres).
+fn tyre_grip_factor(distance: f64, tyre_life: f64, tyre_wear: f64, tyre_cliff: f64, tyre_cliff_len: f64) -> f64 {
+    let used = distance.min(tyre_life) / tyre_life;
+    let mut g = 1.0 - tyre_wear * used;
+    if distance > tyre_life {
+        g *= 1.0 - tyre_cliff * (1.0_f64).min((distance - tyre_life) / tyre_cliff_len);
+    }
+    g.max(0.1)
+}
+
+fn main() {
+    let (p, style) = load_params();
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let init_line = match lines.next() {
+        Some(Ok(s)) => s,
+        _ => return,
+    };
+    let init = parse(&init_line);
+    let me = init.get("you").map(|v| v.as_f64()).unwrap_or(0.0) as i64;
+
+    let track = init.get("track").unwrap_or(&Json::Null);
+    let pts = track.get("points").map(|v| v.as_arr()).unwrap_or(&[]);
+    let n = pts.len();
+    let mut xs = vec![0.0; n];
+    let mut ys = vec![0.0; n];
+    let mut ws = vec![0.0; n];
+    let mut surf = vec![0i64; n];
+    for (i, pt) in pts.iter().enumerate() {
+        let a = pt.as_arr();
+        xs[i] = a.get(0).map(|v| v.as_f64()).unwrap_or(0.0);
+        ys[i] = a.get(1).map(|v| v.as_f64()).unwrap_or(0.0);
+        ws[i] = a.get(2).map(|v| v.as_f64()).unwrap_or(0.0);
+        surf[i] = a.get(3).map(|v| v.as_f64()).unwrap_or(0.0) as i64;
+    }
+
+    let c = init.get("constants").unwrap_or(&Json::Null);
+    let g = field(c, "G");
+    let g = if g == 0.0 { 9.81 } else { g };
+    let car_radius = field(c, "CAR_RADIUS");
+    let car_radius = if car_radius == 0.0 { 1.5 } else { car_radius };
+    let yaw_max = field(c, "YAW_MAX");
+    let yaw_max = if yaw_max == 0.0 { 2.0 } else { yaw_max };
+    let yaw_full_speed = field(c, "YAW_FULL_SPEED");
+    let yaw_full_speed = if yaw_full_speed == 0.0 { 8.0 } else { yaw_full_speed };
+
+    // Tyre wear + engine constants (all sent in init.constants).
+    let tyre_grip = field(c, "TYRE_GRIP");
+    let tyre_grip = if tyre_grip == 0.0 { 1.0 } else { tyre_grip };
+    let tyre_life = field(c, "TYRE_LIFE");
+    let tyre_life = if tyre_life == 0.0 { 8000.0 } else { tyre_life };
+    let tyre_wear = field(c, "TYRE_WEAR");
+    let tyre_wear = if tyre_wear == 0.0 { 0.03 } else { tyre_wear };
+    let tyre_cliff = field(c, "TYRE_CLIFF");
+    let tyre_cliff = if tyre_cliff == 0.0 { 0.2 } else { tyre_cliff };
+    let tyre_cliff_len = field(c, "TYRE_CLIFF_LENGTH");
+    let tyre_cliff_len = if tyre_cliff_len == 0.0 { 800.0 } else { tyre_cliff_len };
+    // Tyre wear only matters over 3+ laps (qualifying is 2 laps, negligible wear).
+    let laps = init.get("laps").map(|v| v.as_f64()).unwrap_or(2.0) as i64;
+    let use_tyre_wear = laps >= 3;
+
+    let mu_asphalt = p["mu"];
+    let mu_gravel = p["mu_gravel"];
+
+    // centerline geometry
+    let mut tx = vec![0.0; n];
+    let mut ty = vec![0.0; n];
+    for i in 0..n {
+        let a = (i + n - 1) % n;
+        let b = (i + 1) % n;
+        let dx = xs[b] - xs[a];
+        let dy = ys[b] - ys[a];
+        let mut d = (dx * dx + dy * dy).sqrt();
+        if d < 1e-9 {
+            d = 1.0;
+        }
+        tx[i] = dx / d;
+        ty[i] = dy / d;
+    }
+    let mut nx = vec![0.0; n];
+    let mut ny = vec![0.0; n];
+    for i in 0..n {
+        nx[i] = -ty[i];
+        ny[i] = tx[i];
+    }
+    let lim: Vec<f64> = (0..n)
+        .map(|i| (ws[i] * 0.5 - car_radius - p["line_margin"]).max(0.0))
+        .collect();
+
+    // racing line: elastic band
+    let mut bigx = xs.clone();
+    let mut bigy = ys.clone();
+    for _ in 0..(p["line_iters"] as usize) {
+        let mut nxx = vec![0.0; n];
+        let mut nyy = vec![0.0; n];
+        for i in 0..n {
+            let a = (i + n - 1) % n;
+            let b = (i + 1) % n;
+            let mx = 0.5 * (bigx[a] + bigx[b]);
+            let my = 0.5 * (bigy[a] + bigy[b]);
+            let mut d = (mx - xs[i]) * nx[i] + (my - ys[i]) * ny[i];
+            d = clamp(d, -lim[i], lim[i]);
+            nxx[i] = xs[i] + nx[i] * d;
+            nyy[i] = ys[i] + ny[i] * d;
+        }
+        bigx = nxx;
+        bigy = nyy;
+    }
+    let x = bigx;
+    let y = bigy;
+
+    // racing line geometry
+    let mut l = vec![0.0; n];
+    let mut sline = vec![0.0; n];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        l[i] = ((x[j] - x[i]).powi(2) + (y[j] - y[i]).powi(2)).sqrt();
+    }
+    let mut acc = 0.0;
+    for i in 0..n {
+        sline[i] = acc;
+        acc += l[i];
+    }
+    let total = acc;
+
+    let mut hd = vec![0.0; n];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        hd[i] = (y[j] - y[i]).atan2(x[j] - x[i]);
+    }
+    let mut curv = vec![0.0; n];
+    for i in 0..n {
+        let a = (i + n - 1) % n;
+        let mut ds = 0.5 * (l[a] + l[i]);
+        if ds < 1e-6 {
+            ds = 1e-6;
+        }
+        curv[i] = wrap(hd[i] - hd[a]) / ds;
+    }
+    let mut sm = vec![0.0; n];
+    for i in 0..n {
+        sm[i] = 0.25 * curv[(i + n - 1) % n] + 0.5 * curv[i] + 0.25 * curv[(i + 1) % n];
+    }
+    curv = sm;
+
+    // speed profile (rebuilt per lap to account for tyre wear and damage)
+    let vmax = p["vmax"];
+    let safety = p["safety"];
+    let brake = p["brake"];
+    let brake_gravel = p["brake_gravel"];
+    let build_speed = |grip_scale: f64| -> Vec<f64> {
+        let vmax_eff = vmax;
+        let mut vv = vec![0.0; n];
+        for i in 0..n {
+            let mu = if surf[i] == 1 { mu_gravel } else { mu_asphalt } * tyre_grip * grip_scale;
+            let k = curv[i].abs();
+            let sp = if k < 1e-4 {
+                vmax_eff
+            } else {
+                let t = (mu * g / k).sqrt() * safety;
+                if t > vmax_eff {
+                    vmax_eff
+                } else {
+                    t
+                }
+            };
+            vv[i] = sp;
+        }
+        for _ in 0..2 {
+            for i in (0..n).rev() {
+                let j = (i + 1) % n;
+                let b = if surf[i] == 1 { brake_gravel } else { brake };
+                let cap = (vv[j] * vv[j] + 2.0 * b * l[i]).sqrt();
+                if cap < vv[i] {
+                    vv[i] = cap;
+                }
+            }
+        }
+        vv
+    };
+    let mut v = build_speed(1.0);
+
+    let mut hint = 0usize;
+    let mut stuck_ticks = 0i32;
+    let mut rev_ticks = 0i32;
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for line in lines {
+        let line = match line {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        let msg = parse(&line);
+        if msg.get("type").map(|v| v.as_str()) != Some("tick") {
+            continue;
+        }
+        let cars = msg.get("cars").map(|v| v.as_arr()).unwrap_or(&[]);
+        let mut mycar: Option<&Json> = None;
+        for cc in cars {
+            if cc.get("id").map(|v| v.as_f64()).unwrap_or(-1.0) as i64 == me {
+                mycar = Some(cc);
+                break;
+            }
+        }
+        let car = match mycar {
+            Some(c) => c,
+            None => continue,
+        };
+
+        let cx = field(car, "x");
+        let cy = field(car, "y");
+        let heading = field(car, "heading");
+        let vx = field(car, "vx");
+        let vy = field(car, "vy");
+        let speed = (vx * vx + vy * vy).sqrt();
+        let vlong = vx * heading.cos() + vy * heading.sin();
+
+        // Rebuild the speed profile every tick to track tyre wear (3+ lap races only).
+        if use_tyre_wear {
+            let gf = tyre_grip_factor(field(car, "distance"), tyre_life, tyre_wear, tyre_cliff, tyre_cliff_len);
+            v = build_speed(gf);
+        }
+
+        let (s, idx, _dist) = locate(&x, &y, &sline, &l, cx, cy, hint);
+        hint = idx;
+
+        let surface = field(car, "surface") as i64;
+        let target = if surface == 2 {
+            8.0
+        } else {
+            speed_at(&v, &sline, &l, total, s + (1.5_f64).max(speed * 0.18))
+        };
+
+        // traffic awareness
+        let my_dist = field(car, "distance");
+        let fx = heading.cos();
+        let fy = heading.sin();
+        let rx = -fy;
+        let ry = fx;
+        // (gap, lat, damage)
+        let mut car_ahead: Option<(f64, f64, f64)> = None;
+        let mut car_behind: Option<(f64, f64, f64)> = None;
+        let mut car_side: Option<f64> = None;
+        for other in cars {
+            if other.get("id").map(|v| v.as_f64()).unwrap_or(-1.0) as i64 == me
+                || flag(other, "finished")
+                || flag(other, "dnf")
+            {
+                continue;
+            }
+            let ds = field(other, "distance") - my_dist;
+            if ds.abs() > 45.0 {
+                continue;
+            }
+            let dx = field(other, "x") - cx;
+            let dy = field(other, "y") - cy;
+            let lon = dx * fx + dy * fy;
+            let lat = dx * rx + dy * ry;
+            if lat.abs() > 7.0 {
+                continue;
+            }
+            if ds > 0.5 && ds < 35.0 && lon > 0.0 {
+                if car_ahead.is_none() || ds < car_ahead.unwrap().0 {
+                    car_ahead = Some((ds, lat, field(other, "damage")));
+                }
+            } else if ds > -30.0 && ds < -0.5 && lon < 0.0 {
+                if car_behind.is_none() || ds > car_behind.unwrap().0 {
+                    car_behind = Some((ds, lat, field(other, "damage")));
+                }
+            }
+            if ds.abs() < 5.0 && lat.abs() < 4.5 {
+                if car_side.is_none() || lat.abs() < car_side.unwrap().abs() {
+                    car_side = Some(lat);
+                }
+            }
+        }
+
+        let max_off = (ws[idx] * 0.5 - car_radius - 0.35).max(0.0);
+        let line_off = (x[idx] - xs[idx]) * nx[idx] + (y[idx] - ys[idx]) * ny[idx];
+        let mut off = 0.0_f64;
+        let mut speed_scale = 1.0_f64;
+
+        if style == "agresif" {
+            if let Some((gap, lat_a, _)) = car_ahead {
+                if gap < p["atk_gap"] {
+                    off = (if lat_a <= 0.0 { 1.0 } else { -1.0 }) * max_off * p["atk_off"];
+                }
+            }
+            if let Some(lat) = car_side {
+                off = (if lat > 0.0 { -1.0 } else { 1.0 }) * max_off.min(p["side_clear"]);
+            }
+        } else if style == "defansif" {
+            if let Some((gap, _, _)) = car_behind {
+                if car_ahead.is_none() && gap > -16.0 {
+                    let (i_in, _) = index_at(&sline, &l, total, s + 16.0);
+                    off = (if curv[i_in] >= 0.0 { 1.0 } else { -1.0 }) * max_off * 0.55;
+                }
+            }
+            if let Some((gap, _, dmg)) = car_ahead {
+                if gap < 20.0 {
+                    speed_scale = 0.96;
+                    if gap < 7.0 {
+                        speed_scale = 0.90;
+                    }
+                    if dmg > 0.5 {
+                        speed_scale = speed_scale.min(0.94);
+                    }
+                }
+            }
+            if let Some(lat) = car_side {
+                off = (if lat > 0.0 { -1.0 } else { 1.0 }) * max_off.min(p["side_clear"] * 0.8);
+            }
+        } else if style == "taciz" {
+            if let Some((gap, lat_a, _)) = car_ahead {
+                if gap < p["taciz_gap"] {
+                    let side = if lat_a >= 0.0 { 1.0 } else { -1.0 };
+                    off = clamp(lat_a + side * p["ram_off"], -max_off, max_off);
+                }
+            }
+            if let Some(lat) = car_side {
+                off = clamp(lat, -max_off, max_off);
+            }
+        } else if style == "adaptif" {
+            if let Some((gap, lat_a, _)) = car_ahead {
+                if gap < p["atk_gap"] {
+                    off = (if lat_a <= 0.0 { 1.0 } else { -1.0 }) * max_off * p["atk_off"];
+                    if let Some(lat) = car_side {
+                        off = (if lat > 0.0 { -1.0 } else { 1.0 }) * max_off.min(p["side_clear"]);
+                    }
+                }
+            } else if let Some((gap, _, _)) = car_behind {
+                if gap > -16.0 {
+                    let (i_in, _) = index_at(&sline, &l, total, s + 16.0);
+                    off = (if curv[i_in] >= 0.0 { 1.0 } else { -1.0 }) * max_off * 0.55;
+                    if let Some(lat) = car_side {
+                        off = (if lat > 0.0 { -1.0 } else { 1.0 }) * max_off.min(p["side_clear"] * 0.8);
+                    }
+                }
+            } else {
+                if let Some(lat) = car_side {
+                    off = (if lat > 0.0 { -1.0 } else { 1.0 }) * max_off.min(p["side_clear"] * 0.6);
+                }
+                if let Some((gap, _, _)) = car_ahead {
+                    if gap < 6.0 && speed > 4.0 {
+                        speed_scale = 0.97;
+                    }
+                }
+            }
+        } else {
+            // dengeli
+            if let Some(lat) = car_side {
+                off = (if lat > 0.0 { -1.0 } else { 1.0 }) * max_off.min(p["side_clear"] * 0.6);
+            }
+            if let Some((gap, _, _)) = car_ahead {
+                if gap < 6.0 && speed > 4.0 {
+                    speed_scale = 0.97;
+                }
+            }
+        }
+
+        off = clamp(off, -(max_off + line_off), max_off - line_off);
+        let target = target * speed_scale;
+
+        // steering: pure pursuit
+        let ld = clamp(
+            p["ld_base"] + p["ld_gain"] * speed,
+            p["ld_min"],
+            p["ld_max"],
+        );
+        let (mut txp, mut typ, ipt) = point_at(&x, &y, &sline, &l, total, s + ld);
+        if off != 0.0 {
+            txp += nx[ipt] * off;
+            typ += ny[ipt] * off;
+        }
+        let alpha = wrap((typ - cy).atan2(txp - cx) - heading);
+        let turn_scale = clamp(vlong.abs() / yaw_full_speed, 0.08, 1.0);
+        let denom = yaw_max * turn_scale;
+        let k_pp = 2.0 * alpha.sin() / ld;
+        let mut steer = clamp(p["steer_gain"] * vlong * k_pp / denom, -1.0, 1.0);
+
+        // throttle
+        let err = target - speed;
+        let mut thr = if err > p["thr_a"] {
+            1.0
+        } else if err > p["thr_b"] {
+            clamp(p["thr_c"] + err * p["thr_d"], 0.0, 1.0)
+        } else if err > -p["thr_coast"] {
+            0.0
+        } else {
+            clamp(err * p["brake_gain"], -p["brake_max"], 0.0)
+        };
+
+        // boost
+        let mut boost = 0i32;
+        let energy = field(car, "energy");
+        let mut boost_v = p["boost_v"];
+        let mut boost_k = p["boost_k"];
+        if (style == "agresif" || style == "taciz" || style == "adaptif")
+            && car_ahead.is_some()
+            && car_ahead.unwrap().0 < 30.0
+        {
+            boost_v *= p["atk_boost"];
+            boost_k *= 1.50;
+        } else if (style == "defansif" || style == "adaptif") && car_behind.is_some() && car_ahead.is_none() {
+            boost_k *= 0.80;
+        }
+        if (surface == 0 || surface == 1 || surface == 3)
+            && energy > p["boost_energy"]
+            && speed > boost_v
+        {
+            let ahead = p["boost_ahead_base"] + speed * p["boost_ahead_gain"];
+            let mut k_ahead = 0.0;
+            let mut ss = s;
+            while ss < s + ahead {
+                let (i2, _) = index_at(&sline, &l, total, ss);
+                let ak = curv[i2].abs();
+                if ak > k_ahead {
+                    k_ahead = ak;
+                }
+                ss += 5.0;
+            }
+            if k_ahead < boost_k {
+                boost = 1;
+            }
+        }
+
+        // stuck recovery
+        if speed < 0.6 && thr > 0.5 {
+            stuck_ticks += 1;
+            if stuck_ticks > 40 {
+                thr = -1.0;
+                steer = -steer;
+                rev_ticks = 20;
+            }
+        } else {
+            stuck_ticks = 0;
+        }
+        if rev_ticks > 0 {
+            thr = -1.0;
+            rev_ticks -= 1;
+            if rev_ticks == 0 {
+                stuck_ticks = 0;
+            }
+        }
+
+        writeln!(out, "{:.3} {:.4} {}", thr, steer, boost).ok();
+        out.flush().ok();
+    }
+}

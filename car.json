@@ -1,0 +1,17 @@
+{
+  "name": "hachiware",
+  "look": {
+    "body": "gt",
+    "color": "#73a0b5",
+    "accent": "#ffffff",
+    "pattern": "chevron"
+  },
+  "setup": {
+    "wing": 5,
+    "gearing": 4.4,
+    "boost": "overboost",
+    "rechargeS": 8,
+    "tyres": "medium",
+    "body": "light"
+  }
+}
