@@ -227,8 +227,8 @@ const DEFAULTS: &[(&str, f64)] = &[
     // on mixed dry+rain, 2+3 lap races (including one 3-car race for the traffic parameters).
     ("mu", 0.9900428663612398),
     ("mu_gravel", 0.5671178369172448),
-    ("safety", 0.9984955643962984),
-    ("brake", 8.656294666189261),
+    ("safety", 0.997711671914649),
+    ("brake", 8.23943557774011),
     ("brake_gravel", 6.392162646347162),
     // Rain grip loss per surface at full rain (hidden in [0.25,0.40] / [0.10,0.20] / [0.20,0.30]).
     ("wet_loss_asphalt", 0.3407474595381587),
@@ -250,9 +250,9 @@ const DEFAULTS: &[(&str, f64)] = &[
     // 0 = never use kerbs (tested slower, so kept at ~0).
     ("kerb_extra", 0.012073013068585346),
     ("vmax", 67.49370280759472),
-    ("line_iters", 106.17968957597331),
-    ("line_margin", 0.24204816202942772),
-    ("ld_base", 10.703169473686101),
+    ("line_iters", 96.68775389599668),
+    ("line_margin", 0.15024032958407388),
+    ("ld_base", 11.443208126936849),
     ("ld_gain", 0.7911232395360877),
     ("ld_min", 9.938993905336726),
     ("ld_max", 34.823300589313355),
@@ -265,7 +265,7 @@ const DEFAULTS: &[(&str, f64)] = &[
     ("brake_gain", 0.5914944673695939),
     ("brake_max", 0.9688370752518557),
     ("boost_k", 0.00305105750162007),
-    ("boost_v", 19.535444003278272),
+    ("boost_v", 25.444282428551475),
     ("boost_energy", 0.028733214778771533),
     ("boost_ahead_base", 40.19227370479357),
     ("boost_ahead_gain", 1.6120943017447429),
