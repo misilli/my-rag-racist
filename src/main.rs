@@ -274,6 +274,13 @@ const DEFAULTS: &[(&str, f64)] = &[
     // boost_mu_scale > 1 = optimistic about the hidden grip (lets more pushes through).
     ("boost_phys", 1.0),
     ("boost_mu_scale", 1.15),
+    // Minimum-time line (test): after the shortest-path band, locally move points to shorten
+    // the predicted lap time, then smooth and keep the result only if it still wins.
+    ("line_opt", 1.0),
+    ("line_opt_step", 0.5),
+    ("line_opt_sweeps", 3.0),
+    ("line_smooth", 3.0),
+    ("line_dbg", 0.0),
     ("atk_gap", 26.00052465981241),
     ("atk_off", 0.8675203854718437),
     ("atk_boost", 0.7901211649589576),
@@ -413,6 +420,67 @@ fn tyre_grip_factor(distance: f64, tyre_life: f64, tyre_wear: f64, tyre_cliff: f
         g *= 1.0 - tyre_cliff * (1.0_f64).min((distance - tyre_life) / tyre_cliff_len);
     }
     g.max(0.1)
+}
+
+/// Predicted dry lap time of a candidate line under the same speed model as the bot.
+/// Used only at init, to turn the shortest-path band into a minimum-time line.
+fn line_time(
+    cx: &[f64],
+    cy: &[f64],
+    surf: &[i64],
+    mu_a: f64,
+    mu_g: f64,
+    g: f64,
+    vmax: f64,
+    safety: f64,
+    brake: f64,
+    brake_g: f64,
+) -> f64 {
+    let n = cx.len();
+    let mut l = vec![0.0; n];
+    let mut hd = vec![0.0; n];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let dx = cx[j] - cx[i];
+        let dy = cy[j] - cy[i];
+        l[i] = (dx * dx + dy * dy).sqrt().max(1e-6);
+        hd[i] = dy.atan2(dx);
+    }
+    let mut k = vec![0.0; n];
+    for i in 0..n {
+        let a = (i + n - 1) % n;
+        let ds = (0.5 * (l[a] + l[i])).max(1e-6);
+        k[i] = wrap(hd[i] - hd[a]) / ds;
+    }
+    let mut sm = vec![0.0; n];
+    for i in 0..n {
+        sm[i] = 0.25 * k[(i + n - 1) % n] + 0.5 * k[i] + 0.25 * k[(i + 1) % n];
+    }
+    let mut v = vec![0.0; n];
+    for i in 0..n {
+        let m = if surf[i] == 1 { mu_g } else { mu_a };
+        let kk = sm[i].abs();
+        v[i] = if kk < 1e-4 {
+            vmax
+        } else {
+            ((m * g / kk).sqrt() * safety).min(vmax)
+        };
+    }
+    for _ in 0..2 {
+        for i in (0..n).rev() {
+            let j = (i + 1) % n;
+            let b = if surf[i] == 1 { brake_g } else { brake };
+            let cap = (v[j] * v[j] + 2.0 * b * l[i]).sqrt();
+            if cap < v[i] {
+                v[i] = cap;
+            }
+        }
+    }
+    let mut t = 0.0;
+    for i in 0..n {
+        t += l[i] / v[i].max(1e-6);
+    }
+    t
 }
 
 fn main() {
@@ -569,8 +637,89 @@ fn main() {
         bigx = nxx;
         bigy = nyy;
     }
-    let x = bigx;
-    let y = bigy;
+    let mut x = bigx;
+    let mut y = bigy;
+
+    // Minimum-time line: the elastic band above minimises length, not time.  Move each point
+    // along its normal while that shortens the predicted lap time under the same speed model
+    // (the profile used below).  Then smooth the line once and keep it only if it still beats
+    // the band, so a model-only wiggle cannot get through.
+    if p["line_opt"] > 0.5 {
+        let mu_a = mu_asphalt;
+        let mu_g = mu_gravel;
+        let vmax_l = p["vmax"];
+        let safety_l = p["safety"];
+        let brake_l = p["brake"];
+        let brake_g_l = p["brake_gravel"];
+        let t_band = line_time(&x, &y, &surf, mu_a, mu_g, g, vmax_l, safety_l, brake_l, brake_g_l);
+        let mut lx = x.clone();
+        let mut ly = y.clone();
+        let mut best = t_band;
+        let mut step = p["line_opt_step"];
+        let sweeps = p["line_opt_sweeps"].max(1.0) as usize;
+        for _ in 0..sweeps {
+            for i in 0..n {
+                let off0 = (lx[i] - xs[i]) * nx[i] + (ly[i] - ys[i]) * ny[i];
+                let mut best_off = off0;
+                for sgn in [-1.0_f64, 1.0] {
+                    let cand = clamp(off0 + sgn * step, -lim_right[i], lim_left[i]);
+                    if (cand - off0).abs() < 1e-9 {
+                        continue;
+                    }
+                    lx[i] = xs[i] + nx[i] * cand;
+                    ly[i] = ys[i] + ny[i] * cand;
+                    let t = line_time(
+                        &lx, &ly, &surf, mu_a, mu_g, g, vmax_l, safety_l, brake_l, brake_g_l,
+                    );
+                    if t < best - 1e-9 {
+                        best = t;
+                        best_off = cand;
+                    }
+                }
+                lx[i] = xs[i] + nx[i] * best_off;
+                ly[i] = ys[i] + ny[i] * best_off;
+            }
+            step *= 0.5;
+        }
+        let mut sx = vec![0.0; n];
+        let mut sy = vec![0.0; n];
+        let sm_mode = p["line_smooth"];
+        for i in 0..n {
+            if sm_mode < 0.5 {
+                sx[i] = lx[i];
+                sy[i] = ly[i];
+            } else if sm_mode < 4.5 {
+                let a = (i + n - 1) % n;
+                let c = (i + 1) % n;
+                sx[i] = 0.25 * lx[a] + 0.5 * lx[i] + 0.25 * lx[c];
+                sy[i] = 0.25 * ly[a] + 0.5 * ly[i] + 0.25 * ly[c];
+            } else {
+                let a = (i + n - 2) % n;
+                let b = (i + n - 1) % n;
+                let c = (i + 1) % n;
+                let d = (i + 2) % n;
+                sx[i] = (lx[a] + 4.0 * lx[b] + 6.0 * lx[i] + 4.0 * lx[c] + lx[d]) / 16.0;
+                sy[i] = (ly[a] + 4.0 * ly[b] + 6.0 * ly[i] + 4.0 * ly[c] + ly[d]) / 16.0;
+            }
+            let off = clamp(
+                (sx[i] - xs[i]) * nx[i] + (sy[i] - ys[i]) * ny[i],
+                -lim_right[i],
+                lim_left[i],
+            );
+            sx[i] = xs[i] + nx[i] * off;
+            sy[i] = ys[i] + ny[i] * off;
+        }
+        let t_smooth = line_time(&sx, &sy, &surf, mu_a, mu_g, g, vmax_l, safety_l, brake_l, brake_g_l);
+        if t_smooth < t_band - 1e-6 {
+            x = sx;
+            y = sy;
+            if p["line_dbg"] > 0.5 {
+                eprintln!("LINE band={:.3}s opt={:.3}s smooth={:.3}s", t_band, best, t_smooth);
+            }
+        } else if p["line_dbg"] > 0.5 {
+            eprintln!("LINE rejected band={:.3}s opt={:.3}s smooth={:.3}s", t_band, best, t_smooth);
+        }
+    }
 
     // Which racing-line points actually ride on a kerb (car centre beyond the track edge).
     let mut on_kerb_pt = vec![false; n];
